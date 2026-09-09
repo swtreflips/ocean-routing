@@ -390,15 +390,29 @@ _MSK_OCEAN_TYPES = {"OCEAN", "BARGE", "FEEDER", "WATER"}
 
 
 def _msk_facility_name(loc_block):
-    """Pull a clean place name (e.g. 'Bangkok') from a vesselPortCall/location/railSchedule block."""
+    """Pull a clean place name (e.g. 'Bangkok') from a vesselPortCall/location/railSchedule block.
+
+    Reads the GEO_ID slot because `enrich_location_codes` rewrites exactly that slot from a code to
+    a place name before this runs. What comes back is therefore a name on a good run and a raw code
+    on a bad one — which `normalize_pod` detects and shouts about rather than title-casing.
+
+    BY TYPE, NOT BY POSITION. This took `alternativeCodes[0]` and assumed it was the GEO_ID.
+    `alternativeCodes` is a list of typed entries, so a response that ever puts a different type
+    first would hand back something that was never enriched and never could be. Ordering is not
+    part of the contract; `alternativeCodeType` is.
+    """
     if not loc_block:
         return None
     facility = (loc_block.get("location") or {}).get("facility") or loc_block.get("facility") or {}
     alts = facility.get("alternativeCodes") or []
-    if alts:
-        code = alts[0].get("alternativeCode")
-        if code:
-            return code
+    geo = next(
+        (a for a in alts if (a.get("alternativeCodeType") or "").upper() == "GEO_ID"),
+        None,
+    )
+    # Falling back to the first entry keeps the old behaviour for any response that omits the type.
+    code = (geo or (alts[0] if alts else {})).get("alternativeCode")
+    if code:
+        return code
     # fallbacks
     return facility.get("name") or facility.get("facilityCode")
 

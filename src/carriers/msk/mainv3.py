@@ -211,11 +211,36 @@ def _collect_codes(obj, found):
             _collect_codes(it, found)
 
 
+def _qualified_name(data):
+    """'City, ST' / 'City, Country' from a geography-API response (mirrors v1 `qualified_name`).
+
+    Storing only `cityName` is what put bare 'Atlanta' and 'Cincinnati' in the cache, and threw away
+    the country and region that tell a Manzanillo in Panama from one in Mexico. US and Canada take
+    the region code because that is world_ports' canonical shape; everyone else the country name.
+    """
+    city = (data.get("cityName") or "").strip()
+    if not city:
+        return None
+    cc = (data.get("countryCode") or "").strip().upper()
+    region = (data.get("regionCode") or "").strip().upper()
+    country = (data.get("countryName") or "").strip()
+    if cc in {"US", "CA"} and region:
+        return f"{city}, {region}"
+    if country:
+        return f"{city}, {country}"
+    return city
+
+
 def _apply_codes(obj, mapping):
-    """Rewrite 'alternativeCode' values in place using mapping (mirrors v1)."""
+    """Rewrite 'alternativeCode' values in place using mapping (mirrors v1).
+
+    `.get(v)` rather than `v in mapping`: the cache holds None for "not asked" and False for
+    "asked, no answer", and both satisfy `in` — so the old test overwrote a good code with a falsy
+    value and the place name became whatever the facility fallback held.
+    """
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k == "alternativeCode" and v in mapping:
+            if k == "alternativeCode" and isinstance(v, str) and mapping.get(v):
                 obj[k] = mapping[v]
             else:
                 _apply_codes(v, mapping)
@@ -244,15 +269,32 @@ def enrich_location_codes(raw_dir, label):
             docs[fp] = json.load(f)
         _collect_codes(docs[fp], codes)
 
-    # 2. resolve codes not yet resolved (absent or cached as None — v1 retries None)
-    pending = [c for c in codes if cache.get(c) is None]
+    # 2. resolve what still needs it.
+    #
+    # THREE STATES: None = never asked, False = asked and it has no answer, str = resolved. The old
+    # two-state form re-requested a permanently-404 code on every run for ever. A bare cached name
+    # (no comma) is also pending, so entries written under the old cityName-only rule upgrade
+    # themselves once and pick up their region or country.
+    def _needs(v):
+        if v is None:
+            return True
+        if v is False:
+            return False
+        return isinstance(v, str) and "," not in v
+
+    pending = [c for c in codes if _needs(cache.get(c))]
     print(f"🗺️ [{label}] {len(codes)} codes seen, {len(pending)} to resolve via geography API")
     for code in pending:
         try:
             r = requests.get(LOC_BASE_URL + str(code), headers=LOC_HEADERS, timeout=10)
-            cache[code] = r.json().get("cityName") if r.status_code == 200 else None
+            if r.status_code == 200:
+                name = _qualified_name(r.json())
+                cache[code] = name if name else False
+            else:
+                # 404 is settled; 429/5xx is not, so only the former stops being retried.
+                cache[code] = False if r.status_code == 404 else None
         except Exception as e:
-            cache[code] = None
+            cache[code] = None          # network trouble is transient by assumption
             print(f"  ❌ {code}: {e}")
         _atomic_write_json(cache, CITY_CODES_FILE)
         time.sleep(LOC_DELAY)

@@ -5,6 +5,7 @@ import sys
 os.environ['GDAL_DATA'] = os.path.join(f'{os.sep}'.join(sys.executable.split(os.sep)[:-1]), 'Library', 'share', 'gdal')
 
 import json
+import re
 import time
 import random
 import shutil
@@ -372,9 +373,59 @@ if not output_json.exists():
 with output_json.open("r", encoding="utf-8") as f:
     codes_dict = json.load(f)
 
-# --- Filter only codes with null values ---
-pending_codes = [code for code, value in codes_dict.items() if value is None]
-print(f"📋 {len(pending_codes)} codes pending API lookup")
+
+def qualified_name(data):
+    """Build 'City, ST' / 'City, Country' from a geography-API response.
+
+    STORING ONLY cityName WAS THE BUG. The API returns countryCode, countryName, regionCode and
+    unLocCode alongside it, and throwing those away is what put bare 'Atlanta' and 'Cincinnati' in
+    the cache — and with them 86 unqualified last_cy rows that split lanes downstream.
+
+    It also threw away the only thing that can settle an ambiguous city. 'Manzanillo' is a port in
+    Mexico (MXZLO) and another in Panama (PAMIT); 'Wilmington' is one in Delaware (USILG) and
+    another in North Carolina (USILM). Names cannot tell those apart and codes can — see
+    common/portdb.resolve_by_unlocode, whose docstring names this exact Manzanillo pair.
+
+    US AND CANADA TAKE THE REGION CODE, everyone else the country name, because that is the shape
+    world_ports uses for canonical_name: 'Los Angeles, CA', 'Prince Rupert, BC',
+    'Busan, Republic Of Korea'. Matching it here means normalize_pod resolves on the first try
+    instead of guessing from a bare city.
+
+    Returns None when there is nothing to qualify with, so the caller can decide.
+    """
+    city = (data.get("cityName") or "").strip()
+    if not city:
+        return None
+    cc = (data.get("countryCode") or "").strip().upper()
+    region = (data.get("regionCode") or "").strip().upper()
+    country = (data.get("countryName") or "").strip()
+    if cc in {"US", "CA"} and region:
+        return f"{city}, {region}"
+    if country:
+        return f"{city}, {country}"
+    return city
+
+
+# --- What still needs an API call ---
+#
+# THREE STATES, NOT TWO. `null` used to mean both "never tried" and "tried and failed", so a code
+# Maersk 404s on was re-requested on every run for ever, half a second at a time. `false` now means
+# "asked, and it has no answer" and is skipped.
+#
+# A BARE VALUE IS ALSO PENDING, which is how the 103 codes cached before this change upgrade
+# themselves: a name with no comma was resolved under the old cityName-only rule and is worth
+# asking about again to pick up its region or country. One pass of ~50 seconds, once.
+def _needs_lookup(value):
+    if value is None:
+        return True                      # never asked
+    if value is False:
+        return False                     # asked, no answer — do not keep asking
+    return isinstance(value, str) and "," not in value  # legacy bare name, upgrade it
+
+
+pending_codes = [code for code, value in codes_dict.items() if _needs_lookup(value)]
+legacy = sum(1 for c in pending_codes if isinstance(codes_dict.get(c), str))
+print(f"📋 {len(pending_codes)} codes pending API lookup ({legacy} of them re-resolving a bare name)")
 
 # --- Atomic write helper (safe for Path objects) ---
 def atomic_write_json(data: dict, path: Path):
@@ -392,13 +443,21 @@ for i, code in enumerate(pending_codes, start=1):
         response = requests.get(url, headers=headers, timeout=10)
         if response.status_code == 200:
             data = response.json()
-            city_name = data.get("cityName")
-            codes_dict[code] = city_name
-            print(f"[{i}/{len(pending_codes)}] ✅ {code} → {city_name}")
+            name = qualified_name(data)
+            # A 200 with no usable city is a permanent answer, not a transient one: `false` so the
+            # next run does not ask again. `None` is reserved for "not yet asked".
+            codes_dict[code] = name if name else False
+            unloc = (data.get("unLocCode") or "").strip()
+            print(f"[{i}/{len(pending_codes)}] ✅ {code} → {name or '(no city)'}"
+                  + (f"  [{unloc}]" if unloc else ""))
         else:
-            codes_dict[code] = None
-            print(f"[{i}/{len(pending_codes)}] ⚠️ {code} (HTTP {response.status_code})")
+            # A 404 is settled; a 429/5xx is not, so only the former stops being retried.
+            settled = response.status_code == 404
+            codes_dict[code] = False if settled else None
+            print(f"[{i}/{len(pending_codes)}] ⚠️ {code} (HTTP {response.status_code})"
+                  + (" — recorded as unresolvable" if settled else " — will retry next run"))
     except Exception as e:
+        # Network trouble is transient by assumption: leave it pending.
         codes_dict[code] = None
         print(f"[{i}/{len(pending_codes)}] ❌ {code}: {e}")
 
@@ -420,10 +479,17 @@ with output_json.open("r", encoding="utf-8") as f:
 print(f"✅ Loaded {len(code_to_city)} location mappings.")
 
 def replace_codes(obj):
-    """Recursively walk through any JSON structure and replace matching alternativeCodes."""
+    """Recursively walk through any JSON structure and replace matching alternativeCodes.
+
+    `.get(v)` RATHER THAN `v in code_to_city`, and the difference is a real failure. The cache holds
+    `None` for a code that has not been resolved and `False` for one that cannot be — both of which
+    satisfy `in`, so the old test replaced a perfectly good GEO_ID with a null and the port name
+    downstream became whatever the facility fallback happened to hold. A falsy entry now leaves the
+    code alone, so it survives to be caught by the sweep below instead of vanishing.
+    """
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k == "alternativeCode" and v in code_to_city:
+            if k == "alternativeCode" and isinstance(v, str) and code_to_city.get(v):
                 obj[k] = code_to_city[v]
             else:
                 replace_codes(v)
@@ -469,7 +535,45 @@ for file in os.listdir(PROCESSING_DIR):
     if rec is not None:
         all_canonical.append(rec)
 
-# --- Log any ports that couldn't be resolved against portdbCanonical.json ---
+# === Did the enrichment actually work? ===
+#
+# NOTHING USED TO CHECK, and that is why five rows reached Supabase with `3Knwba31Fuu5K` as their
+# port of discharge and `2TK5NLOD7R0O6` / `146PS27H0RZMO` as their transshipments — all three
+# resolvable, all three present in city_codes.json, none of them rewritten. They sat there for six
+# days because every step reported success and no step asked whether the output was sane.
+#
+# A code in a place field is not a cosmetic problem: analytics keys corridor identity on those
+# strings, so a leaked GEO_ID mints its own corridor that can never merge with the real one.
+#
+# Checked on the CANONICAL records rather than the raw files, because that is what gets uploaded —
+# the rewrite reporting "updated" is not evidence that nothing survived it.
+_GEO_ID_IN_OUTPUT = re.compile(r"^(?=.*\d)[A-Z0-9]{13}$", re.IGNORECASE)
+leaked = {}
+for rec in all_canonical:
+    places = [rec.get("port_of_loading"), rec.get("last_cy")]
+    for sch in rec.get("schedules") or []:
+        places.append(sch.get("port_of_discharge"))
+        places.extend(sch.get("ts_ports") or [])
+        places.extend(sch.get("route_ports") or [])
+    for p in places:
+        if isinstance(p, str) and _GEO_ID_IN_OUTPUT.match(p.strip()):
+            leaked.setdefault(p.strip(), 0)
+            leaked[p.strip()] += 1
+
+if leaked:
+    print("\n" + "=" * 72)
+    print("[FAIL] GEO_IDs survived enrichment and are in the canonical output:")
+    for code, n in sorted(leaked.items(), key=lambda kv: -kv[1]):
+        known = code_to_city.get(code)
+        why = f"cached as {known!r} - the rewrite missed it" if known else "not in city_codes.json"
+        print(f"   {code}  x{n}  ({why})")
+    print("   These will mint their own corridors downstream. Do not upload this run without")
+    print("   checking why replace_codes did not reach them.")
+    print("=" * 72 + "\n")
+else:
+    print("[ok] no GEO_IDs survived into the canonical output")
+
+# --- Log any ports that couldn't be resolved against world_ports (see common/portdb.py) ---
 unresolved = get_unresolved()
 if unresolved:
     uf = get_unique_filename(LOG_DIR / f"MSK_unresolved_ports_{today_str}.csv")
