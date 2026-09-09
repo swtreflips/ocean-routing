@@ -706,8 +706,14 @@ def _iso_date_or_none(value):
     if "," in s:
         s = s.split(",", 1)[0].strip()
 
-    # Drop time after T or whitespace
-    s = s.split("T", 1)[0].split(" ", 1)[0]
+    # Drop the time component. Only split on "T" for a genuine ISO datetime —
+    # a blind split truncates month abbreviations that contain a T, which is
+    # every OCT date ("OCT-07-2026" -> "OC" -> unparseable).
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})[T ]", s)
+    if m:
+        s = m.group(1)
+    else:
+        s = s.split(" ", 1)[0]
 
     # ISO
     try:
