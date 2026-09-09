@@ -30,6 +30,21 @@ from utils import (
     get_unresolved,
 )
 
+
+def safe_to_csv(df, path, retries=5, backoff=1.0, **kwargs):
+    """to_csv that retries on PermissionError (OneDrive sync / Excel locks)."""
+    for attempt in range(retries):
+        try:
+            df.to_csv(path, **kwargs)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            wait = backoff * (attempt + 1)
+            print(f"🔒 CSV locked ({path}), retrying in {wait}s...")
+            time.sleep(wait)
+
+
 # --- Project root (Schedules/) ---
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
@@ -101,7 +116,7 @@ quotes_progress["LastCY"] = quotes_progress.apply(
 )
 
 # --- Step 5: Save progress ---
-quotes_progress.to_csv(progress_file, index=False)
+safe_to_csv(quotes_progress, progress_file, index=False)
 
 print("✅ Progress saved to:", progress_file)
 print(quotes_progress[["ID", "Final Destination", "LastCY", "status"]])
@@ -176,7 +191,7 @@ for idx, row in quotes.iterrows():
     if not from_codes or not to_codes:
         print(f"[{idx+1}/{total}] Skipping {from_city} → {to_city} (missing code)")
         quotes.at[idx, "status"] = "skipped_not_found"
-        quotes.to_csv(progress_file, index=False)
+        safe_to_csv(quotes, progress_file, index=False)
         continue
 
     success = False
@@ -243,7 +258,7 @@ for idx, row in quotes.iterrows():
             time.sleep(sleep_time)
 
     quotes.at[idx, "status"] = "done" if success else "no_records"
-    quotes.to_csv(progress_file, index=False)
+    safe_to_csv(quotes, progress_file, index=False)
 
 
 # Functions
@@ -352,7 +367,7 @@ for file in os.listdir(PROCESSING_DIR):
     if rec is not None:
         all_canonical.append(rec)
 
-# --- Log any ports that couldn't be resolved against portdbCanonical.json ---
+# --- Log any ports that couldn't be resolved against world_ports (see common/portdb.py) ---
 unresolved = get_unresolved()
 if unresolved:
     uf = get_unique_filename(LOG_DIR / f"YML_unresolved_ports_{today_str}.csv")
@@ -370,7 +385,7 @@ try:
         df["Query Date"] = pd.to_datetime(df["Query Date"], errors="coerce").dt.strftime("%m/%d/%Y %H:%M:%S")
 
     csv_out = get_unique_filename(CSV_DIR / f"YML_{filename_timestamp}.csv")
-    df.to_csv(csv_out, index=False, encoding="utf-8-sig")
+    safe_to_csv(df, csv_out, index=False, encoding="utf-8-sig")
     print(f"✅ Combined CSV created: {csv_out}")
     print(df.head())
 
