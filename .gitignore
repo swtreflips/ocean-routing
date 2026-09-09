@@ -35,6 +35,12 @@ src/carriers/*/pendingFixes*
 # assets — they are rewritten on each run). E.g. MSK's Maersk geo-code cache.
 src/carriers/*/city_codes.json
 
+# portdb's snapshot of world_ports, rewritten on every successful fetch. It is a
+# per-machine fallback for running offline, not a source of truth — the bundled
+# portdbCanonical.json is the committed floor. Committing it would put a stale
+# copy of the table in the repo and make every scrape run show up as a diff.
+.portdb_cache.json
+
 # Generated runtime data
 src/data/*/raw/
 src/data/*/log/

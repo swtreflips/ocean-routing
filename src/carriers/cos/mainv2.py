@@ -497,7 +497,7 @@ for file in os.listdir(RAW_DIR):
         if rec is not None:
             all_canonical.append(rec)
 
-# --- Log any ports that couldn't be resolved against portdbCanonical.json ---
+# --- Log any ports that couldn't be resolved against world_ports (see common/portdb.py) ---
 unresolved = get_unresolved()
 if unresolved:
     uf = get_unique_filename(LOG_DIR / f"COSv2_unresolved_ports_{today_str}.csv")
