@@ -550,3 +550,110 @@ def build_canonical_record(file_path):
         "final_destination": final_destination,
         "schedules": schedules,
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Chrome version detection for undetected_chromedriver.
+#
+# uc.Chrome(version_main=N) must match the INSTALLED Chrome major version, or the
+# driver refuses to start:
+#   "This version of ChromeDriver only supports Chrome version 148,
+#    Current browser version is 152.0.7977.82"
+#
+# Chrome auto-updates silently, so any hardcoded N breaks on its own schedule —
+# which is exactly what happened to the 148 that used to be pinned in mainv2.py
+# and mainv3.py. Detect it at runtime instead.
+#
+# Returns None if detection fails, which lets undetected_chromedriver fall back to
+# its own auto-detection rather than pinning a number that is definitely wrong.
+# ─────────────────────────────────────────────────────────────────────────────
+def chrome_major():
+    """Installed Chrome major version as an int, or None to let uc auto-detect."""
+    import re
+    import subprocess
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(
+                        hive, r"Software\Google\Chrome\BLBeacon"
+                    ) as key:
+                        version, _ = winreg.QueryValueEx(key, "version")
+                        return int(str(version).split(".")[0])
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    for cmd in (["google-chrome", "--version"], ["chrome", "--version"]):
+        try:
+            out = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=10
+            ).stdout
+            match = re.search(r"(\d+)\.", out)
+            if match:
+                return int(match.group(1))
+        except Exception:
+            continue
+
+    return None
+
+
+def get_new_session(bootstrap_url="https://www.zim.com/"):
+    """Bootstrap Akamai cookies with a real Chrome (COS pattern): launch
+    undetected_chromedriver, visit zim.com so Akamai Bot Manager issues its cookies
+    (ak_bmsc / bm_sv / bm_sz / _abck), grab cookies + real UA, quit Chrome. VISIBLE
+    window on purpose — headless is denied and harvests nothing.
+
+    apigw.zim.com sits behind Akamai Bot Manager: a cookie-less request gets a 403
+    "Access Denied" (errors.edgesuite.net) regardless of endpoint version or how
+    complete the headers are. This bootstrap is what makes every ZIM query work.
+
+    Returns {"cookies": {name: value}, "headers": {...}}.
+    """
+    import time
+    import undetected_chromedriver as uc
+
+    # Silence undetected_chromedriver's __del__ cleanup (see COS v2 for rationale).
+    uc.Chrome.__del__ = lambda self: None
+
+    print("🌐 Bootstrapping new ZIM session (Chrome window will open briefly)...")
+    major = chrome_major()
+    options = uc.ChromeOptions()
+    options.add_argument("--window-size=1440,900")
+    driver = uc.Chrome(version_main=major, options=options)
+    try:
+        driver.get(bootstrap_url)
+        time.sleep(8)                           # let Akamai's bm scripts run
+        cookies = {c["name"]: c["value"] for c in driver.get_cookies()}
+        ua = driver.execute_script("return navigator.userAgent;")
+    finally:
+        driver.quit()
+
+    # Keep sec-ch-ua consistent with the (dynamic) user-agent we ship alongside it.
+    ua_major = major or 152
+    sec_ch_ua = (f'"Google Chrome";v="{ua_major}", "Chromium";v="{ua_major}", '
+                 f'"Not)A;Brand";v="24"')
+
+    headers = {
+        "accept": "application/json, text/plain, */*",
+        "accept-language": "en-US,en;q=0.9",
+        "culture": "en-US",
+        "origin": "https://www.zim.com",
+        "pageid": "16439",
+        "priority": "u=1, i",
+        "referer": "https://www.zim.com/",
+        "sec-ch-ua": sec_ch_ua,
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
+        "user-agent": ua,
+    }
+    akamai = [n for n in cookies if n in ("ak_bmsc", "bm_sv", "bm_sz", "_abck")]
+    print(f"✅ ZIM session established ({len(cookies)} cookies; Akamai: {akamai})")
+    return {"cookies": cookies, "headers": headers}

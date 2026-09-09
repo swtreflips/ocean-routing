@@ -16,6 +16,9 @@ os.environ['GDAL_DATA'] = os.path.join(f'{os.sep}'.join(sys.executable.split(os.
 # errors.edgesuite.net) — so like COS we bootstrap cookies with a real Chrome
 # (undetected_chromedriver, VISIBLE window: headless gets denied and harvests 0
 # cookies), quit Chrome, and reuse the cookies in requests; re-bootstrap on 403.
+# That bootstrap is utils.get_new_session(), shared with main.py/mainv2.py; it
+# detects the installed Chrome major at runtime (utils.chrome_major()) instead of
+# pinning one — a pinned version breaks silently whenever Chrome auto-updates.
 # v2 response still contains the v1-shaped `routes` (edge legs), so the v1 parser
 # (utils.build_canonical_record) works unchanged; v2 adds midPoints/emissions data
 # we don't consume. Ports come back as names (portArrivalName), so NO location-code
@@ -36,15 +39,12 @@ import time
 import random
 import requests
 import pandas as pd
-import undetected_chromedriver as uc
 from pathlib import Path
 from datetime import datetime, timezone
 from collections import defaultdict
 
-# Silence undetected_chromedriver's __del__ cleanup (see COS v2 for rationale).
-uc.Chrome.__del__ = lambda self: None
-
 from utils import (
+    get_new_session,
     get_unique_filename,
     get_unique_path,
     assign_snapshot,
@@ -156,42 +156,9 @@ def make_params(pol_code, pod_code):
     }
 
 
-def get_new_session():
-    """Bootstrap Akamai cookies with a real Chrome (COS pattern): launch
-    undetected_chromedriver, visit zim.com so Akamai Bot Manager issues its
-    cookies (ak_bmsc / bm_sv / bm_sz / _abck), grab cookies + real UA, quit
-    Chrome. VISIBLE window on purpose — headless is denied and harvests nothing.
-    Returns {"cookies": {name: value}, "headers": {...}}."""
-    print("🌐 Bootstrapping new ZIM session (Chrome window will open briefly)...")
-    options = uc.ChromeOptions()
-    options.add_argument("--window-size=1440,900")
-    driver = uc.Chrome(version_main=148, options=options)
-    try:
-        driver.get(BOOTSTRAP_URL)
-        time.sleep(8)                           # let Akamai's bm scripts run
-        cookies = {c["name"]: c["value"] for c in driver.get_cookies()}
-        ua = driver.execute_script("return navigator.userAgent;")
-    finally:
-        driver.quit()
-    headers = {
-        "accept": "application/json, text/plain, */*",
-        "accept-language": "en-US,en;q=0.9",
-        "culture": "en-US",
-        "origin": "https://www.zim.com",
-        "pageid": "16439",
-        "priority": "u=1, i",
-        "referer": "https://www.zim.com/",
-        "sec-ch-ua": '"Google Chrome";v="149", "Chromium";v="149", "Not)A;Brand";v="24"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"',
-        "sec-fetch-dest": "empty",
-        "sec-fetch-mode": "cors",
-        "sec-fetch-site": "same-site",
-        "user-agent": ua,
-    }
-    akamai = [n for n in cookies if n in ("ak_bmsc", "bm_sv", "bm_sz", "_abck")]
-    print(f"✅ ZIM session established ({len(cookies)} cookies; Akamai: {akamai})")
-    return {"cookies": cookies, "headers": headers}
+# get_new_session() lives in utils.py (shared with main.py / mainv2.py): it launches
+# a real Chrome to harvest Akamai's cookies, and detects the installed Chrome major
+# at runtime rather than pinning one that Chrome's auto-updater will invalidate.
 
 
 # =========================================================================
@@ -238,7 +205,7 @@ def _scrape_pair(pol_name, pod_name, row, raw_dir, label, sweep_state):
                 if code in (401, 403) and attempt == 1 and not sweep_state["rebooted"]:
                     sweep_state["rebooted"] = True
                     print(f"⛔ [{label}] {code} — Akamai rejected creds; re-bootstrapping session...")
-                    new = get_new_session()
+                    new = get_new_session(BOOTSTRAP_URL)
                     creds["cookies"], creds["headers"] = new["cookies"], new["headers"]
                     continue                         # retry same pair with fresh creds
                 break
@@ -389,7 +356,7 @@ inland_quotes = build_quotes([(o, d) for o in origins for d in inland_dests], "V
 secondary_quotes = None
 
 # Bootstrap ONCE; the same creds serve both passes (re-bootstrapped on 403).
-creds = get_new_session()
+creds = get_new_session(BOOTSTRAP_URL)
 
 try:
     # --- 1. inland scrape ---

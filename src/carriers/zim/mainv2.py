@@ -23,14 +23,11 @@ import time
 import random
 import requests
 import pandas as pd
-import undetected_chromedriver as uc
 from pathlib import Path
 from datetime import datetime, timezone, date
 
-# Silence undetected_chromedriver's __del__ cleanup (see COS v2 for rationale).
-uc.Chrome.__del__ = lambda self: None
-
 from utils import (
+    get_new_session,
     get_unique_filename,
     get_unique_path,
     assign_snapshot,
@@ -126,41 +123,9 @@ def make_params(pol_code, pod_code):
     }
 
 
-def get_new_session():
-    """Bootstrap Akamai cookies with a real Chrome (COS pattern): launch
-    undetected_chromedriver, visit zim.com so Akamai Bot Manager issues its cookies
-    (ak_bmsc / bm_sv / bm_sz / _abck), grab cookies + real UA, quit Chrome. VISIBLE
-    window on purpose — headless is denied and harvests nothing."""
-    print("🌐 Bootstrapping new ZIM session (Chrome window will open briefly)...")
-    options = uc.ChromeOptions()
-    options.add_argument("--window-size=1440,900")
-    driver = uc.Chrome(version_main=148, options=options)
-    try:
-        driver.get(BOOTSTRAP_URL)
-        time.sleep(8)                           # let Akamai's bm scripts run
-        cookies = {c["name"]: c["value"] for c in driver.get_cookies()}
-        ua = driver.execute_script("return navigator.userAgent;")
-    finally:
-        driver.quit()
-    headers = {
-        "accept": "application/json, text/plain, */*",
-        "accept-language": "en-US,en;q=0.9",
-        "culture": "en-US",
-        "origin": "https://www.zim.com",
-        "pageid": "16439",
-        "priority": "u=1, i",
-        "referer": "https://www.zim.com/",
-        "sec-ch-ua": '"Google Chrome";v="149", "Chromium";v="149", "Not)A;Brand";v="24"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"',
-        "sec-fetch-dest": "empty",
-        "sec-fetch-mode": "cors",
-        "sec-fetch-site": "same-site",
-        "user-agent": ua,
-    }
-    akamai = [n for n in cookies if n in ("ak_bmsc", "bm_sv", "bm_sz", "_abck")]
-    print(f"✅ ZIM session established ({len(cookies)} cookies; Akamai: {akamai})")
-    return {"cookies": cookies, "headers": headers}
+# get_new_session() lives in utils.py (shared with main.py / mainv3.py): it launches
+# a real Chrome to harvest Akamai's cookies, and detects the installed Chrome major
+# at runtime rather than pinning one that Chrome's auto-updater will invalidate.
 
 
 # =========================
@@ -200,7 +165,7 @@ def _scrape_pair(pol_name, pod_name, row, sweep_state, stats):
                 if code in (401, 403) and attempt == 1 and not sweep_state["rebooted"]:
                     sweep_state["rebooted"] = True
                     print(f"⛔ {code} — Akamai rejected creds; re-bootstrapping session...")
-                    new = get_new_session()
+                    new = get_new_session(BOOTSTRAP_URL)
                     creds["cookies"], creds["headers"] = new["cookies"], new["headers"]
                     continue                         # retry same pair with fresh creds
                 break
@@ -337,7 +302,7 @@ quotes = build_quotes([(o, p) for o in origins for p in port_dests], "V2")
 print(f"✅ Query matrix built: {len(origins)} origins × {len(port_dests)} ports = {len(quotes)} pairs.")
 
 # Bootstrap Akamai session ONCE; re-bootstrapped inside a sweep on a 403/401.
-creds = get_new_session()
+creds = get_new_session(BOOTSTRAP_URL)
 
 try:
     scrape_matrix(quotes)

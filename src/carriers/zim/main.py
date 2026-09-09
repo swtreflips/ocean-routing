@@ -20,6 +20,7 @@ from utils import (
     geocode_city,
     resolve_missing_locations,
     build_voronoi_lookup,
+    get_new_session,
     get_unique_filename,
     get_unique_path,
     assign_snapshot,
@@ -135,8 +136,13 @@ with open(cities_file, "r", encoding="utf-8") as f:
     zim_cities = json.load(f)
 
 
-API_URL = "https://apigw.zim.com/digitalSchedules/PointToPoint/v1"
+# apigw.zim.com sits behind Akamai Bot Manager. A cookie-less request gets a 403
+# "Access Denied" (errors.edgesuite.net) no matter which endpoint version or how
+# complete the headers are — so creds come from utils.get_new_session(), which
+# harvests Akamai's cookies with a real Chrome (same bootstrap as mainv2/mainv3).
+API_URL = "https://apigw.zim.com/digitalSchedules/PointToPoint/v2"
 API_KEY = "9d63cf020a4c4708a7b0ebfe39578300"
+BOOTSTRAP_URL = "https://www.zim.com/"
 
 FROM_DATE = today  # Dynamic current date
 DELAY_RANGE = (2, 4.5)
@@ -157,14 +163,22 @@ def get_locations(port_name: str):
     return entry if isinstance(entry, list) else [entry]
 
 def make_params(pol_code: str, pod_code: str):
-    """Return query parameters for GET request."""
+    """Return query parameters for GET request.
+
+    pol_code/pod_code are the FULL stored portCode including their ';N' suffix
+    (';10' marine, ';0' land) — the live UI sends the stored suffix verbatim, so we
+    do too. The old code stripped the suffix and forced ';10' on both ends, which is
+    wrong for the inland yards most LastCY values resolve to (USCHI;0, USATL;0, …).
+    """
     return {
-        "PortCode": f"{pol_code};10",
-        "PortDestinationCode": f"{pod_code};10",
+        "PortCode": pol_code,
+        "PortDestinationCode": pod_code,
         "Direction": "true",
         "FromDate": FROM_DATE_STR,  # ✅ Fixed: required format
         "WeeksAhead": "4",
         "CountryCode": "US",
+        "CargoType": "true",
+        "EmissionsType": "true",
         "subscription-key": API_KEY
     }
 
@@ -180,6 +194,13 @@ def get_unique_filename(base_path: Path):
             return new_name
         i += 1
 
+
+
+# === SESSION ===
+# Bootstrap Akamai cookies once up front (opens a visible Chrome for ~8s, then quits
+# it). Re-bootstrapped at most once per run if Akamai starts rejecting the creds.
+creds = get_new_session(BOOTSTRAP_URL)
+session_state = {"rebooted": False}
 
 
 # === MAIN LOOP ===
@@ -202,9 +223,9 @@ try:
         success = False
 
         for pol in pol_locations:
-            pol_code = pol.get("portCode", "").split(";")[0]
+            pol_code = pol.get("portCode", "")
             for pod in pod_locations:
-                pod_code = pod.get("portCode", "").split(";")[0]
+                pod_code = pod.get("portCode", "")
                 pod_name_proper = pod.get("shortPortName", pod_name)
 
                 params = make_params(pol_code, pod_code)
@@ -212,20 +233,19 @@ try:
                 retried = False
                 while True:
                     try:
-                        headers = {
-                            "accept": "application/json, text/plain, */*",
-                            "accept-language": "en-US,en;q=0.9",
-                            "cache-control": "no-cache",
-                            "culture": "en-US",
-                            "origin": "https://www.zim.com",
-                            "pageid": "16439",
-                            "pragma": "no-cache",
-                            "referer": "https://www.zim.com/",
-                            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
-                        }
+                        resp = requests.get(API_URL, headers=creds["headers"],
+                                            params=params, cookies=creds["cookies"],
+                                            timeout=40)
+                        print(f"📡 {pol_name}({pol_code}) → {pod_name_proper}({pod_code}): {resp.status_code}")
 
-                        resp = requests.get(API_URL, headers=headers, params=params, timeout=40)
-                        print(f"📡 {pol_name} → {pod_name_proper}: {resp.status_code}")
+                        # 401/403 = Akamai rejected the cookies (expired or flagged).
+                        # Retrying with the same creds is pointless — get fresh ones,
+                        # once per run, then retry this pair.
+                        if resp.status_code in (401, 403) and not session_state["rebooted"]:
+                            session_state["rebooted"] = True
+                            print(f"⛔ {resp.status_code} — Akamai rejected creds; re-bootstrapping session...")
+                            creds = get_new_session(BOOTSTRAP_URL)
+                            continue
 
                         if resp.status_code != 200:
                             if not retried and MAX_RETRIES > 0:
@@ -246,30 +266,6 @@ try:
                                 f.write(resp.text)
                             break
 
-                        if not data.get("routes") and not data.get("midPoints"):
-                            print(f"⚪ No schedules for {pol_name} → {pod_name_proper}")
-                        else:
-                            success = True
-
-                            # === WRAP EVERYTHING ===
-                            wrapped = {
-                                "query_date": query_timestamp,
-                                "PortOfLoading": pol_name,
-                                "LastCY": pod_name_proper,
-                                "OFQ": row.get("ID"),
-                                "FinalDestination": row.get("Final Destination"),
-
-                                # Rename: previously "routes", now full "schedules" payload
-                                "schedules": data
-                            }
-
-                            # === SAVE FILE ===
-                            pol_short = (pol_name or "").replace(" ", "")[:5]
-                            pod_short = (pod_name or "").replace(" ", "")[:5]
-                            filename = PROCESSING_DIR / f"ZIM_{pol_short}_{pod_short}_{filename_timestamp}.json"
-                            with open(filename, "w", encoding="utf-8") as f:
-                                json.dump(wrapped, f, ensure_ascii=False, indent=2)
-                            print(f"✅ Saved schedules → {filename}")
                         if not data.get("routes") and not data.get("midPoints"):
                             print(f"⚪ No schedules for {pol_name} → {pod_name_proper}")
                         else:
@@ -327,7 +323,7 @@ for file in os.listdir(PROCESSING_DIR):
     if rec is not None:
         all_canonical.append(rec)
 
-# --- Log any ports that couldn't be resolved against portdbCanonical.json ---
+# --- Log any ports that couldn't be resolved against world_ports (see common/portdb.py) ---
 unresolved = get_unresolved()
 if unresolved:
     uf = get_unique_filename(LOG_DIR / f"ZIM_unresolved_ports_{today_str}.csv")
