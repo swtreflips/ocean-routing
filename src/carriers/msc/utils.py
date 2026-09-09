@@ -12,7 +12,7 @@ import hashlib
 _SRC = Path(__file__).resolve().parents[2]            # ocean-routing/src
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
-from common.portdb import normalize_ports, get_unresolved  # noqa: E402
+from common.portdb import normalize_ports, get_unresolved, resolve_by_unlocode  # noqa: E402
 
 
 def _trim_vessel(raw):
@@ -425,6 +425,26 @@ def _msc_legs(route):
     """
     raw_legs = sorted(route.get("RouteScheduleLegDetails", []) or [],
                       key=lambda l: l.get("LegSequence", 0))
+
+    def port(leg_dict, which):
+        """Port name for a leg, preferring MSC's UN/LOCODE over its port name.
+
+        MSC supplies <which>PortUNCode alongside <which>PortName on every leg. The
+        code identifies the port outright; the name does not. 'MANZANILLO' alone is
+        MXZLO (Mexico, Pacific) or PAMIT (Panama, Caribbean) -- 2,900 km apart, and
+        name matching cannot choose. Resolving the code here means ts_ports,
+        route_ports and the CSV all inherit the right answer, because they are all
+        derived from these leg dicts.
+
+        Falls back to the raw name when the code is absent or unknown to the port
+        db, so downstream normalize_ports() still applies and anything genuinely
+        unresolvable still lands in the unresolved log.
+        """
+        if not leg_dict:
+            return None
+        name = leg_dict.get(which + "PortName")
+        # MSC spells the arrival id 'ArrivalPortPortId' but the code 'ArrivalPortUNCode'.
+        return resolve_by_unlocode(leg_dict.get(which + "PortUNCode")) or name
     n = len(raw_legs)
     if n == 0:
         return []
@@ -433,8 +453,8 @@ def _msc_legs(route):
         v = leg.get("Vessel") or {}
         vname = v.get("VesselName") or ""
         return [{
-            "pol": leg.get("DeparturePortName"),
-            "pod": leg.get("ArrivalPortName"),
+            "pol": port(leg, "Departure"),
+            "pod": port(leg, "Arrival"),
             "label": _msc_leg_label(vname, leg.get("DepartureVoyageNo")),
             "is_ocean": _msc_is_ocean(vname),
             "etd": leg.get("EstimatedDepartureTime"),
@@ -447,8 +467,8 @@ def _msc_legs(route):
         v = leg.get("Vessel") or {}
         vname = v.get("VesselName") or ""
         out.append({
-            "pol": leg.get("DeparturePortName"),
-            "pod": nxt.get("ArrivalPortName") or nxt.get("DeparturePortName"),
+            "pol": port(leg, "Departure"),
+            "pod": port(nxt, "Arrival") or port(nxt, "Departure"),
             "label": _msc_leg_label(vname, leg.get("DepartureVoyageNo")),
             "is_ocean": _msc_is_ocean(vname),
             "etd": leg.get("EstimatedDepartureTime"),
