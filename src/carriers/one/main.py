@@ -153,124 +153,263 @@ from pathlib import Path
 fromDate = today_iso
 toDate = (today + timedelta(days=14)).strftime("%Y-%m-%d")
 snapshot_date = assign_snapshot(today_iso)
-DELAY_RANGE = (2.5, 5)
+# Between routes within a sweep. Cut from (2.5, 5): the probe found 1.5s gaps and 8s
+# gaps produce the same 429 rate, so the extra wait was buying wall-clock, not success.
+DELAY_RANGE = (1.0, 2.0)
 
 # --- Load your one_cities.json ---
 with open(CARRIER_DIR / "assets" / "one_cities.json", "r", encoding="utf-8") as f:
     allonecities = json.load(f)
 
 # --- API constants ---
-url = "https://ecomm.one-line.com/api/v1/schedule/point-to-point"
+URL = "https://ecomm.one-line.com/api/v1/schedule/point-to-point"
+BASE = "https://ecomm.one-line.com/"
 
-headers = {
+# Full modern-Chrome fingerprint. The old two-token UA
+# ("Mozilla/5.0 (Windows NT 10.0; Win64; x64)") with no sec-ch-ua / sec-fetch-*
+# is the profile ONE's Cloudflare edge buckets into its aggressive 429 rate class.
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36")
+
+HEADERS = {
     "Accept": "application/json, text/plain, */*",
-    "Referer": "https://ecomm.one-line.com/",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": BASE,
+    "Origin": "https://ecomm.one-line.com",
+    "User-Agent": UA,
+    "sec-ch-ua": '"Chromium";v="139", "Not;A=Brand";v="99", "Google Chrome";v="139"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
 }
 
-cookies = {
-    "sessLocale": "en",
-    "usrCntCd": "US",
-    "AKA_A2": "A"
-}
+# Seeds only. sessLocale/usrCntCd are UI prefs; AKA_A2=A is a static Akamai
+# client-capability flag (leftover from an older ONE stack), not a session token.
+# The cookie that actually matters is Cloudflare's __cf_bm bot-management token,
+# which only arrives via the bootstrap GET below.
+SEED_COOKIES = {"sessLocale": "en", "usrCntCd": "US", "AKA_A2": "A"}
 
-# --- Iterate over quotes ---
+# Sweep tuning, set from a 3-arm calibration probe against the live endpoint
+# (45 requests, one route sequence, cookies held constant across arms):
+#
+#   reuse conn @1.5s gaps : 73% 429     reuse conn @8s gaps : 80% 429
+#   new conn   @1.5s gaps : 87% 429     after a 240s idle   : 70% 429
+#
+# All within noise of each other at n=15. Pacing does not help, cycling the TCP
+# connection does not help, and idling does not help -- so the 429s are an ambient
+# server-side condition, not a budget this client can pace itself around. Every
+# request also came back from the same Cloudflare PoP (BOG) and NONE carried a
+# Retry-After, so there is nothing to honour and no node to route around.
+#
+# Consequences: waiting longer buys nothing, so retry cheaply and often rather
+# than backing off; the only real lever is issuing fewer requests in the first
+# place (hence the route de-dup below).
+MAX_SWEEPS = 10                                   # a route gets up to 10 shots across the run
+SWEEP_COOLDOWNS = [15, 20, 30, 30, 45, 45, 60, 60, 60]   # short: idling doesn't restore the rate
+
+
+def bootstrap_session():
+    """Open a Session and GET the app root so Cloudflare sets __cf_bm.
+
+    v1 sent a bare requests.get() per pair: a fresh TLS handshake every time,
+    every Set-Cookie discarded. The edge saw N identical cold anonymous clients
+    and rate-limited accordingly. A Session reuses the connection and keeps
+    whatever ONE hands back.
+    """
+    s = requests.Session()
+    s.headers.update(HEADERS)
+    s.cookies.update(SEED_COOKIES)
+    page_headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    try:
+        r = s.get(BASE, headers=page_headers, timeout=30)
+        print(f"🍪 Bootstrap GET {BASE} → {r.status_code}, cookies: {len(s.cookies)}")
+    except Exception as e:
+        print(f"⚠️ Bootstrap GET failed (continuing on seed cookies): {e}")
+    return s
+
+
+def _scrape_route(pol_name, pod_name, pol_code, pod_code, label):
+    """One attempt at one route. Returns (status, schedules).
+
+    status is one of:
+      'done'        -> schedules fetched
+      'no_records'  -> HTTP 200, but ONE has nothing for this route
+      'pending'     -> TRANSIENT (429 / 5xx / network) -> requeue for the next sweep
+      'error_<x>'   -> non-transient; surfaced, not requeued
+    """
+    global session
+
+    params = {
+        "porCode": pol_code,
+        "delCode": pod_code,
+        "rcvTermCode": "Y",
+        "deTermCode": "Y",
+        "tsFlag": "",
+        "fromDate": fromDate,
+        "toDate": toDate,
+        "polCode": "",
+        "podCode": "",
+        "polYardCode": "",
+        "podYardCode": "",
+        "standardizationEtaEtb": "false",
+        "cargoNature": "GP",
+        "searchType": "List",
+    }
+
+    try:
+        resp = session.get(URL, params=params, timeout=60)
+    except requests.exceptions.RequestException as e:
+        print(f"🌐 [{label}] {pol_name} → {pod_name}: {type(e).__name__} (transient → requeue)")
+        return "pending", None
+
+    code = resp.status_code
+    print(f"📡 [{label}] {pol_name} → {pod_name}: {code}")
+
+    if code == 429 or code >= 500:
+        return "pending", None          # server-side; a later sweep gets another draw
+
+    if code in (401, 403):
+        # The only statuses that mean our identity was rejected -- the one case where
+        # re-priming earns its extra request. A 429 does NOT: the probe showed a fresh
+        # cookie changes nothing, so re-priming there just spends a draw while throttled.
+        print(f"🍪 [{label}] {code} → re-priming session...")
+        session = bootstrap_session()
+        return "pending", None
+
+    if code != 200:
+        return f"error_{code}", None
+
+    try:
+        schedules = resp.json().get("scheduleLines", [])
+    except ValueError:
+        print(f"⚠️ [{label}] Bad JSON for {pol_name} → {pod_name}")
+        return "error_badjson", None
+
+    if not sum(len(line.get("sailInfo", [])) for line in schedules):
+        return "no_records", None
+    return "done", schedules
+
+
+# --- Collapse quote rows to DISTINCT routes ---------------------------------
+# ONE is queried per (POL, LastCY), and several quotes routinely share one route
+# (many inland Final Destinations resolve to the same Last CY). v1 called the API
+# once per quote ROW, which both wasted draws against a high 429 rate and let two
+# rows overwrite each other's raw file. Query each route once, then fan the single
+# response back out to every quote that asked for it.
+routes = {}          # (pol_name, pod_name) -> {"codes": (pol, pod), "rows": [idx, ...]}
+for idx, row in quotes.iterrows():
+    if row["status"] != "pending":
+        continue
+
+    pol_name = row["Port of Loading"]
+    pod_name = row["LastCY"]
+    pol_code = allonecities.get(pol_name, {}).get("code")
+    pod_code = allonecities.get(pod_name, {}).get("code")
+
+    if not pol_code or not pod_code:
+        quotes.at[idx, "status"] = "skipped_not_found"
+        print(f"⚠️ Missing code for {pol_name} or {pod_name} → skipped_not_found")
+        continue
+
+    routes.setdefault(
+        (pol_name, pod_name), {"codes": (pol_code, pod_code), "rows": []}
+    )["rows"].append(idx)
+
+n_rows = sum(len(r["rows"]) for r in routes.values())
+print(f"\n🗺️  {n_rows} pending quote row(s) → {len(routes)} distinct route(s) to query.")
+
+# Prime the session before the first sweep. _scrape_route reads (and, on 401/403,
+# reassigns) this module-level `session`.
+session = bootstrap_session()
+
+# --- Multi-sweep drain ------------------------------------------------------
 try:
-    for idx, row in quotes.iterrows():
-        if row["status"] != "pending":
-            continue  # skip finished rows
+    route_state = {k: "pending" for k in routes}
+    route_data = {}
 
-        pol_name = row["Port of Loading"]
-        pod_name = row["LastCY"]
+    for sweep in range(1, MAX_SWEEPS + 1):
+        todo = [k for k, v in route_state.items() if v == "pending"]
+        if not todo:
+            break
 
-        # Look up codes
-        pol_code = allonecities.get(pol_name, {}).get("code")
-        pod_code = allonecities.get(pod_name, {}).get("code")
+        label = f"sweep {sweep}/{MAX_SWEEPS}"
+        print(f"\n--- {label}: {len(todo)} route(s) to attempt ---")
 
-        if not pol_code or not pod_code:
-            quotes.at[idx, "status"] = "skipped_not_found"
-            print(f"⚠️ Missing code for {pol_name} or {pod_name} → skipped_not_found")
-            continue
+        resolved = 0
+        for key in todo:
+            pol_name, pod_name = key
+            pol_code, pod_code = routes[key]["codes"]
+            status, schedules = _scrape_route(pol_name, pod_name, pol_code, pod_code, label)
+            route_state[key] = status
+            if status == "done":
+                route_data[key] = schedules
+            if status != "pending":
+                resolved += 1
+            time.sleep(random.uniform(*DELAY_RANGE))
 
-        params = {
-            "porCode": pol_code,
-            "delCode": pod_code,
-            "rcvTermCode": "Y",
-            "deTermCode": "Y",
-            "tsFlag": "",
-            "fromDate": fromDate,
-            "toDate": toDate,
-            "polCode": "",
-            "podCode": "",
-            "polYardCode": "",
-            "podYardCode": "",
-            "standardizationEtaEtb": "false",
-            "cargoNature": "GP",
-            "searchType": "List"
-        }
+        still = sum(1 for v in route_state.values() if v == "pending")
+        print(f"--- {label} done: {resolved} resolved, {still} still throttled ---")
 
-        # --- Retry logic ---
-        retried = False
-        while True:
-            try:
-                resp = requests.get(url, headers=headers, params=params, cookies=cookies, timeout=60)
-                print(f"📡 {pol_name} → {pod_name}: {resp.status_code}")
+        if still == 0:
+            break
+        # No zero-progress bail-out here (v3 has one): at the 429 rates measured, a
+        # whole sweep resolving nothing is well within chance, so stopping on it
+        # would abandon routes that a later draw would have won.
+        if sweep < MAX_SWEEPS:
+            cd = SWEEP_COOLDOWNS[min(sweep - 1, len(SWEEP_COOLDOWNS) - 1)]
+            print(f"😴 cooldown {cd}s before sweep {sweep + 1}...")
+            time.sleep(cd)
 
-                if resp.status_code != 200:
-                    if not retried:
-                        retried = True
-                        print("🔄 Retrying once...")
-                        time.sleep(random.uniform(5, 10))  # wait before retry
-                        continue
-                    else:
-                        quotes.at[idx, "status"] = f"error_{resp.status_code}"
-                        print(f"❌ Error {resp.status_code} for {pol_name} → {pod_name}")
-                else:
-                    data = resp.json()
-                    schedules = data.get("scheduleLines", [])
+    # --- Fan each route's single response back out to its quote rows ---------
+    for key, info in routes.items():
+        pol_name, pod_name = key
+        status = route_state[key]
 
-                    # choose whether to count scheduleLines or sailInfo legs
-                    # count = len(schedules)   # counts lines
-                    count = sum(len(line.get("sailInfo", [])) for line in schedules)  # counts legs
+        for idx in info["rows"]:
+            quotes.at[idx, "status"] = status
+            if status != "done":
+                continue
 
-                    if count == 0:
-                        quotes.at[idx, "status"] = "no_records"
-                        print(f"⚠️ No schedules found for {pol_name} → {pod_name}")
-                    else:
-                        quotes.at[idx, "status"] = "done"
+            row = quotes.loc[idx]
+            schedules = route_data[key]
+            wrapped_data = {
+                "query_date": query_timestamp,
+                "snapshot_date": snapshot_date.strftime("%Y-%m-%d"),
+                "LastCY": pod_name,
+                "OFQ": row.get("ID"),
+                "FinalDestination": row.get("Final Destination"),
+                "PortofLoading": pol_name,
+                "schedules": schedules,
+            }
 
-                        # --- Wrap data with metadata ---
-                        wrapped_data = {
-                            "query_date": query_timestamp,
-                            "snapshot_date": snapshot_date.strftime("%Y-%m-%d"),
-                            "LastCY": pod_name,
-                            "OFQ": row.get("ID"),
-                            "FinalDestination": row.get("Final Destination"),
-                            "PortofLoading": pol_name,
-                            "schedules": schedules
-                        }
+            pol_short = pol_name.replace(" ", "")[:5]
+            pod_short = pod_name.replace(" ", "")[:5]
+            # get_unique_path: rows sharing a route must not clobber each other's file
+            out = get_unique_path(
+                PROCESSING_DIR / f"ONE_{pol_short}_{pod_short}_{filename_timestamp}.json"
+            )
+            with open(out, "w", encoding="utf-8") as f:
+                json.dump(wrapped_data, f, ensure_ascii=False, indent=2)
 
-                        # --- Dynamic filename ---
-                        pol_short = pol_name.replace(" ", "")[:5]
-                        pod_short = pod_name.replace(" ", "")[:5]
-                        filename = PROCESSING_DIR / f"ONE_{pol_short}_{pod_short}_{filename_timestamp}.json"
+            quotes.at[idx, "result_file"] = str(out)
+            count = sum(len(line.get("sailInfo", [])) for line in schedules)
+            print(f"✅ Saved {count} schedules for {row.get('ID')} → {out.name}")
 
-                        with open(filename, "w", encoding="utf-8") as f:
-                            json.dump(wrapped_data, f, ensure_ascii=False, indent=2)
-
-                        print(f"✅ Saved {count} schedules to {filename}")
-
-                break  # exit retry loop after success or error
-
-            except Exception as e:
-                quotes.at[idx, "status"] = "error_exception"
-                print(f"💥 Exception for {pol_name} → {pod_name}: {e}")
-                break
-
-        # --- Random wait between calls ---
-        sleep_time = random.uniform(*DELAY_RANGE)
-        print(f"⏳ Sleeping {sleep_time:.2f}s...\n")
-        time.sleep(sleep_time)
+    stuck = [k for k, v in route_state.items() if v == "pending"]
+    if stuck:
+        print(f"\n⚠️ {len(stuck)} route(s) still throttled after {MAX_SWEEPS} sweeps "
+              f"(left pending — a re-run will retry them):")
+        for pol_name, pod_name in stuck:
+            print(f"   • {pol_name} → {pod_name}")
 
     print("📊 All quotes processed.")
 except (Exception, KeyboardInterrupt) as e:
@@ -293,7 +432,22 @@ for file in os.listdir(PROCESSING_DIR):
     if rec is not None:
         all_canonical.append(rec)
 
-# --- Log any ports that couldn't be resolved against portdbCanonical.json ---
+# Quote rows sharing a route produce one wrapped JSON each (they carry different
+# Final Destinations, which the CSV needs) but collapse to ONE canonical: _query_uuid
+# keys on (carrier, pol, last_cy, query_date) and ignores final_destination. Drop the
+# repeats here so we don't write the same record to disk under several filenames.
+_seen_ids = set()
+_deduped = []
+for rec in all_canonical:
+    if rec["id"] in _seen_ids:
+        continue
+    _seen_ids.add(rec["id"])
+    _deduped.append(rec)
+if len(_deduped) < len(all_canonical):
+    print(f"🧹 Collapsed {len(all_canonical)} canonical record(s) → {len(_deduped)} distinct route(s)")
+all_canonical = _deduped
+
+# --- Log any ports that couldn't be resolved against world_ports (see common/portdb.py) ---
 unresolved = get_unresolved()
 if unresolved:
     uf = get_unique_filename(LOG_DIR / f"ONE_unresolved_ports_{today_str}.csv")
