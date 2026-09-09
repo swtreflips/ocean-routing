@@ -1,6 +1,7 @@
 from pathlib import Path
 from datetime import datetime
 import calendar
+import re
 import sys
 import pandas as pd
 import geopandas as gpd
@@ -12,7 +13,7 @@ import hashlib
 _SRC = Path(__file__).resolve().parents[2]            # ocean-routing/src
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
-from common.portdb import normalize_ports, get_unresolved  # noqa: E402
+from common.portdb import normalize_port, normalize_ports, get_unresolved  # noqa: E402
 
 
 def _trim_vessel(raw):
@@ -293,60 +294,66 @@ def _to_int_or_none(value):
         return None
 
 
-PORT_NAMES = [
-    "Charleston, SC",
-    "Houston, TX",
-    "Los Angeles, CA",
-    "Miami, FL",
-    "New Orleans, LA",
-    "New York, NY",
-    "Norfolk, VA",
-    "Oakland, CA",
-    "Savannah, GA",
-    "Tampa, FL",
-    "Jacksonville, FL",
-    "Mobile, AL",
-    "Tacoma, WA",
-    "Philadelphia, PA",
-    "Boston, MA",
-    "Long Beach, CA",
-    "Seattle, WA",
-    "Prince Rupert, BC",
-    "Vancouver, BC",
-    "Kansas City, KS",
-    "Kansas City, MO",
-    "Newark, NJ",
-    "Wilmington, NC"
-]
+# A Maersk GEO_ID, not a place: 13 chars of upper alphanumerics containing at least one digit.
+#
+# WHY THIS NEEDS DETECTING AT ALL. `_msk_facility_name` returns the raw `alternativeCode` on
+# purpose, because `enrich_location_codes` is supposed to have rewritten every code to a city name
+# in the raw JSON first. When that misses one, the code reaches here as if it were a port name.
+_GEO_ID_RE = re.compile(r"^(?=.*\d)[A-Z0-9]{13}$", re.IGNORECASE)
 
-_PORT_LOOKUP = {p.lower(): p for p in PORT_NAMES}
-_PORT_LOOKUP.update({p.split(",", 1)[0].strip().lower(): p for p in PORT_NAMES})
+# Warn once per distinct code, not once per row. Five rows carrying one unresolved code is one
+# problem, and this runs for every place on every schedule.
+#
+# ASCII ONLY IN THIS MESSAGE, deliberately. The emoji used elsewhere in this repo raise
+# UnicodeEncodeError on a cp1252 console, and this function is on the per-row path — a print that
+# throws here would take down the whole scrape over a formatting character.
+_warned_geo_ids = set()
 
 
 def normalize_pod(pod):
     """
-    Normalize a port name to 'City Title Case, ST'.
+    Normalize a place name to its `world_ports` canonical form ('City, ST' for US, 'City, Country'
+    otherwise), or return it unchanged when it cannot be resolved.
 
-    1. Lookup against PORT_NAMES (case-insensitive; accepts bare 'city' or
-       full 'city, st').
-    2. Fallback: if the value has a 2-letter state suffix, title-case the
-       city and uppercase the state code.
-    3. Otherwise title-case the whole value.
+    RESOLVES AGAINST world_ports, NOT A LIST IN THIS FILE. It used to check a hardcoded PORT_NAMES
+    of 23 seaports, which is why every inland rail ramp came through bare: Atlanta, Chicago,
+    Cleveland, Pittsburgh, Cincinnati and Salt Lake City are ramps, not ports, so they were never in
+    it. Measured 2026-09-08, that put 86 unqualified `last_cy` values into the database against
+    12,284 clean ones from every other carrier — and each one splits a lane, because
+    'Cartagena, Colombia -> Cincinnati' and '-> Cincinnati, OH' are one commercial lane appearing
+    twice.
 
-    Empty / None passes through unchanged.
+    `ts_ports` and `route_ports` in this same file already went through `normalize_ports`, i.e. the
+    shared portdb resolver. Two normalisers in one row is how the ends of a route came to disagree
+    about what a place is called; there is now one.
+
+    world_ports is also what `set_schedule_geoms` matches against to attach geometry, so a name
+    normalised anywhere else can resolve cleanly and still fail to get a geom. The two have to agree
+    by construction.
+
+    NO MORE `.title()` FALLBACK, and that is a fix rather than a simplification. Title-casing an
+    unresolved value LAUNDERS A FAILURE INTO SOMETHING THAT READS LIKE A PLACE: the GEO_ID
+    '3KNWBA31FUU5K' became '3Knwba31Fuu5K', which is exactly what is sitting in five rows of
+    `port_of_discharge` today. Left verbatim it is obviously wrong, and `portdb.get_unresolved()`
+    records it for curation. An unresolved name should look unresolved.
     """
     if not pod:
         return pod
     raw = str(pod).strip()
-    hit = _PORT_LOOKUP.get(raw.lower())
-    if hit:
-        return hit
-    if "," in raw:
-        city, _, state = raw.rpartition(",")
-        state = state.strip().upper()
-        if len(state) == 2 and state.isalpha():
-            return f"{city.strip().title()}, {state}"
-    return raw.title()
+    if not raw:
+        return pod
+
+    # A leaked code is a scrape bug, not an unknown port. Kept verbatim so it cannot be mistaken for
+    # a place, and shouted about, because it silently mints its own corridor downstream.
+    if _GEO_ID_RE.match(raw):
+        if raw not in _warned_geo_ids:
+            _warned_geo_ids.add(raw)
+            print(f"  [WARN] MSK: unresolved GEO_ID in a place field: {raw!r} "
+                  f"- enrich_location_codes did not rewrite it")
+        return raw
+
+    # normalize_port returns `raw` unchanged when unresolved, and records it for get_unresolved().
+    return normalize_port(raw)
 
 
 def _schedule_uuid(carrier, pol, pod, etd_iso, mother_vessel, raw_schedule_id):
