@@ -8,3 +8,4 @@ selenium
 supabase
 python-dotenv
 searoute
+lxml

@@ -39,6 +39,7 @@ from utils import (
     batch_transform_processing_dir,
     build_canonical_record,
     get_unresolved,
+    chrome_major,
 )
 
 def normalize_city_state(value):
@@ -188,7 +189,8 @@ def create_new_cma_session(headless=False):
         options.headless = True
         options.add_argument("--window-size=1920,1080")
 
-    driver = uc.Chrome(options=options, version_main=148)
+    # Detected at runtime; Chrome auto-updates, so a pinned major eventually breaks.
+    driver = uc.Chrome(options=options, version_main=chrome_major())
 
     try:
         driver.get("https://www.cma-cgm.com/")
@@ -223,134 +225,226 @@ def create_new_cma_session(headless=False):
     finally:
         driver.quit()
 
-today = date.today()
-fromDate = today.strftime("%d-%b-%Y")
+from bs4 import BeautifulSoup
 
-session = create_new_cma_session()
+today = date.today()                       # LOCAL date -> query window (SearchDate)
+fromDate = today.strftime("%d-%b-%Y")
 cities_file = CARRIER_DIR / "assets" / "cma_cities.json"
 
 CMA_URL = "https://www.cma-cgm.com/ebusiness/schedules/routing-finder"
 
+# Cadence tightened ~3.3x (was (3,8)), same proportion as the v2 scripts.
+DELAY_RANGE = (0.9, 2.4)
 
-DELAY_RANGE = (3, 8)
-MAX_RETRIES = 1
+# Sweep retry (like the v2 scripts): a stalled/failed response requeues for a later
+# sweep instead of being silently dropped; a valid OK response with no schedules is a
+# terminal 'no_records', cleanly distinct from a failure.
+MAX_SWEEPS = 6                             # initial pass + up to 5 requeue sweeps
+SWEEP_COOLDOWNS = [30, 60, 120, 240, 480]  # seconds before each requeue sweep
 
-# CMA's bot detection counts cumulative session requests, not just rate. After ~70
-# calls on one session it returns 403s. Take a long break + recreate the session
-# every CALLS_PER_COOLDOWN requests, and also when a 403 fires reactively.
-CALLS_PER_COOLDOWN = 50
-COOLDOWN_RANGE = (45, 75)  # seconds (randomized)
-
-call_counter = 0
-
-
-def take_cooldown(reason: str):
-    """Long pause on the same session to test if cooldown alone dodges cumulative bot detection."""
-    global call_counter
-    cooldown = random.uniform(*COOLDOWN_RANGE)
-    print(f"☕ Cooldown ({reason}): sleeping {cooldown:.1f}s on the same session...")
-    time.sleep(cooldown)
-    call_counter = 0
-    print("✅ Cooldown complete, resuming.")
+# ⚠️ CMA auth session only lasts ~20 requests before it starts 403ing, so recreate it
+# every CALLS_PER_SESSION (proactive) and on a 403 (reactive) — matches CMA v2. (This
+# replaces v1's older 50-call same-session cooldown, which assumed a ~70-call budget.)
+CALLS_PER_SESSION = 17
 
 
-# === MAIN LOOP ===
+def _new_session(state, stats, reason):
+    """(Re)create the CMA session and reset the per-session call counter."""
+    print(f"🔄 (Re)creating CMA session — {reason} (auth ~20-call limit)...")
+    try:
+        if state.get("session") is not None:
+            state["session"].close()
+    except Exception:
+        pass
+    state["session"] = create_new_cma_session()
+    state["calls"] = 0
+    stats["sessions"] += 1
+
+
+def _pace():
+    s = random.uniform(*DELAY_RANGE)
+    print(f"⏳ Sleeping {s:.2f}s")
+    time.sleep(s)
+
+
+def _has_schedules(html_text):
+    """True if the 200 HTML actually carries route cards — the same selector the
+    transform uses. Lets us tell an OK-but-empty result from a real failure."""
+    try:
+        return len(BeautifulSoup(html_text, "lxml").select("article.card-route-horizontal")) > 0
+    except Exception:
+        # If parsing hiccups, fall back to a cheap substring check.
+        return "card-route-horizontal" in html_text
+
+
+def _scrape_pair(idx, row, state, stats):
+    """Query one quote (its POL x LastCY location combos). Save the HTML per combo that
+    returns schedules. Session recreated every CALLS_PER_SESSION calls + on 403.
+
+    Returns status:
+      'done'              -> at least one combo saved a 200 HTML with schedules
+      'no_records'        -> every combo returned a valid 200 with NO schedules
+      'skipped_not_found' -> POL or LastCY has no CMA location
+      'pending'           -> a combo hit a TRANSIENT failure (403 / 429 / 5xx / timeout) — requeue
+      'error'             -> no 200 at all and nothing transient (unexpected)
+    """
+    pol_name = row["Port of Loading"]
+    pod_name = row["LastCY"]
+    print(f"[{idx}] POL='{pol_name}' | LastCY='{pod_name}'")
+    pol_locations = get_locations(pol_name)
+    pod_locations = get_locations(pod_name)
+
+    if not pol_locations or not pod_locations:
+        print(f"⚠️ Missing CMA locations for {pol_name} or {pod_name}")
+        return "skipped_not_found"
+
+    saved_any = empty_any = transient_any = False
+    for pol in pol_locations:
+        for pod in pod_locations:
+            safe_pol = pol_name.replace(" ", "_").replace(",", "").lower()
+            safe_pod = pod["placeName"].replace(" ", "_").replace(",", "").lower()
+            out_file = PROCESSING_DIR / f"cma_{idx}_{safe_pol}_{safe_pod}.html"
+            if out_file.exists():
+                saved_any = True          # already scraped this combo this run (idempotent requeue)
+                continue
+
+            if state["calls"] >= CALLS_PER_SESSION:
+                _new_session(state, stats, f"reached {state['calls']} calls")
+
+            payload = {
+                "ActualPOLDescription": pol["description"],
+                "ActualPODDescription": pod["description"],
+                "ActualPOLType": pol["type"],
+                "ActualPODType": pod["type"],
+                "polDescription": pol["description"],
+                "podDescription": pod["description"],
+                "IsDeparture": "True",
+                "SearchDate": fromDate,
+                "searchRange": "5",
+            }
+            if pod["type"].startswith("Ramp"):
+                payload["podType"] = "Ramp"
+
+            stats["calls"] += 1
+            state["calls"] += 1
+            try:
+                response = state["session"].post(CMA_URL, data=payload, timeout=30)
+            except Exception as e:
+                print(f"💥 {pol_name} → {pod['placeName']}: {e} (transient → requeue)")
+                transient_any = True
+                _pace()
+                continue
+
+            code = response.status_code
+            print(f"📡 {pol_name} → {pod['placeName']}: {code}")
+            if code == 200:
+                if _has_schedules(response.text):
+                    meta_comment = (
+                        "<!-- "
+                        f"POL={pol_name} | LastCY={pod['placeName']} | "
+                        f"FinalDestination={row.get('Final Destination')} | OFQ={row.get('ID')} | "
+                        f"snapshot_date={snapshot_date} | query_date={query_timestamp}"
+                        " -->\n"
+                    )
+                    out_file.write_text(meta_comment + response.text, encoding="utf-8")
+                    print(f"  ✅ saved {out_file.name} (has schedules)")
+                    saved_any = True
+                else:
+                    print("  ◽ 200 but no schedules (no_records)")
+                    empty_any = True
+            elif code == 403:
+                print("  ⛔ 403 — CMA blocked; re-creating session and requeuing")
+                transient_any = True
+                _new_session(state, stats, "403 block")
+            elif code == 429 or code >= 500:
+                print(f"  ⚠️ {code} (transient → requeue)")
+                transient_any = True
+            # else: other 4xx — skip this combo
+
+            _pace()
+
+    if transient_any:
+        return "pending"
+    if saved_any:
+        return "done"
+    if empty_any:
+        return "no_records"
+    return "error"
+
+
+def _log_run_stats(quotes, stats, elapsed):
+    """Run summary to the log: totals, wall-clock, throughput, session re-creations."""
+    def _n(pred):
+        return int(sum(1 for i in quotes.index if pred(quotes.at[i, "status"])))
+
+    calls = stats["calls"]
+    done = _n(lambda s: s == "done")
+    no_records = _n(lambda s: s == "no_records")
+    skipped = _n(lambda s: s == "skipped_not_found")
+    pending = _n(lambda s: s == "pending")
+    errors = _n(lambda s: s == "error")
+
+    mins = elapsed / 60
+    per_min = calls / mins if mins > 0 else 0.0
+    min_per_100 = (mins / calls * 100) if calls > 0 else 0.0
+
+    print("\n" + "=" * 48)
+    print("RUN STATS")
+    print("=" * 48)
+    print(f"  quotes          : {len(quotes)} total")
+    print(f"    done          : {done}")
+    print(f"    no_records    : {no_records}")
+    print(f"    skipped       : {skipped}")
+    print(f"    error         : {errors}")
+    print(f"    pending(left) : {pending}")
+    print(f"  API calls       : {calls}  (a quote can fan out to several POL/POD combos)")
+    print(f"  sessions used   : {stats['sessions']}  (re-created every {CALLS_PER_SESSION} calls / on 403)")
+    print(f"  scrape elapsed  : {elapsed:.1f}s  ({mins:.2f} min)")
+    print(f"  throughput      : {per_min:.1f} calls/min")
+    print(f"                    {min_per_100:.2f} min per 100 calls")
+    print("=" * 48)
+    if pending:
+        print(f"⚠️ {pending} quote(s) still pending after {MAX_SWEEPS} sweeps (no HTML saved for them).")
+
+
+def scrape_quotes(quotes, state):
+    """Multi-sweep drain of the pending quotes (the v2 retry model). Transient failures
+    (403 / 429 / 5xx / timeout) requeue for the next sweep after an escalating cooldown;
+    a whole sweep that resolves nothing aborts (CMA hard-blocking)."""
+    stats = {"calls": 0, "sessions": 1}    # sessions: incremented on each re-create (1 = the initial)
+    t0 = time.perf_counter()
+
+    for sweep in range(1, MAX_SWEEPS + 1):
+        pending_idx = [i for i in quotes.index if quotes.at[i, "status"] == "pending"]
+        if not pending_idx:
+            break
+        print(f"\n--- sweep {sweep}/{MAX_SWEEPS}: {len(pending_idx)} pending quote(s) ---")
+        resolved = 0
+        for idx in pending_idx:
+            status = _scrape_pair(idx, quotes.loc[idx], state, stats)
+            quotes.at[idx, "status"] = status
+            if status != "pending":
+                resolved += 1
+
+        still = sum(1 for i in quotes.index if quotes.at[i, "status"] == "pending")
+        print(f"--- sweep {sweep} done: {resolved} resolved, {still} still pending ---")
+        if still == 0:
+            break
+        if resolved == 0:
+            print(f"🛑 zero progress this sweep — CMA blocking; stopping with {still} pending.")
+            break
+        if sweep < MAX_SWEEPS:
+            cd = SWEEP_COOLDOWNS[min(sweep - 1, len(SWEEP_COOLDOWNS) - 1)]
+            print(f"😴 cooldown {cd}s before requeue sweep {sweep + 1}...")
+            time.sleep(cd)
+
+    _log_run_stats(quotes, stats, time.perf_counter() - t0)
+
+
+# === MAIN LOOP (sweep-driven) ===
+state = {"session": create_new_cma_session(), "calls": 0}   # initial CMA auth session
 try:
-    for idx, row in quotes.iterrows():
-
-        if row["status"] != "pending":
-            continue
-
-        pol_name = row["Port of Loading"]
-        pod_name = row["LastCY"]
-        print(f"Looking up POL: '{pol_name}' | POD: '{pod_name}'")
-        pol_locations = get_locations(pol_name)
-        pod_locations = get_locations(pod_name)
-        print("POL locations:", pol_locations)
-        print("POD locations:", pod_locations)
-
-        if not pol_locations or not pod_locations:
-            quotes.at[idx, "status"] = "skipped_not_found"
-            print(f"⚠️ Missing CMA locations for {pol_name} or {pod_name}")
-            continue
-
-        success = False
-
-        # Loop through all POL/POD combinations
-        for pol in pol_locations:
-            for pod in pod_locations:
-
-                payload = {
-                    "ActualPOLDescription": pol["description"],
-                    "ActualPODDescription": pod["description"],
-                    "ActualPOLType": pol["type"],
-                    "ActualPODType": pod["type"],
-
-                    "polDescription": pol["description"],
-                    "podDescription": pod["description"],
-
-                    "IsDeparture": "True",
-                    "SearchDate": fromDate,
-                    "searchRange": "5",
-                }
-
-                # ✅ Conditional key
-                if pod["type"].startswith("Ramp"):
-                    payload["podType"] = "Ramp"
-
-                print("Calling CMA with:")
-                print(payload)
-                try:
-                    response = session.post(CMA_URL, data=payload, timeout=30)
-                    call_counter += 1
-
-                    if response.status_code == 200:
-                        safe_pol = pol_name.replace(" ", "_").replace(",", "").lower()
-                        safe_pod = pod["placeName"].replace(" ", "_").replace(",", "").lower()
-
-                        out_file = (
-                            PROCESSING_DIR /
-                            f"cma_{idx}_{safe_pol}_{safe_pod}.html"
-                        )
-
-                        meta_comment = (
-                            "<!-- "
-                            f"POL={pol_name} | "
-                            f"LastCY={pod['placeName']} | "
-                            f"FinalDestination={row.get('Final Destination')} | "
-                            f"OFQ={row.get('ID')} | "
-                            f"snapshot_date={snapshot_date} | "
-                            f"query_date={query_timestamp}"
-                            " -->\n"
-                        )
-
-                        out_file.write_text(
-                            meta_comment + response.text,
-                            encoding="utf-8"
-                        )
-
-                        print(f"✅ CMA success: {pol_name} → {pod['placeName']}")
-                        success = True
-                    elif response.status_code == 403:
-                        print(f"⚠️ CMA 403 — likely blocked")
-                        take_cooldown("after 403")
-                    else:
-                        print(f"⚠️ CMA {response.status_code}")
-
-                except Exception as e:
-                    print(f"❌ CMA error: {e}")
-
-                finally:
-                    if call_counter > 0 and call_counter % CALLS_PER_COOLDOWN == 0:
-                        take_cooldown(f"after {call_counter} calls")
-                    else:
-                        sleep_time = random.uniform(*DELAY_RANGE)
-                        print(f"⏳ Sleeping {sleep_time:.2f}s")
-                        time.sleep(sleep_time)
-
-        if not success:
-            quotes.at[idx, "status"] = "failed"
-
+    scrape_quotes(quotes, state)
     print("🏁 All done.")
 except (Exception, KeyboardInterrupt) as e:
     crash_file = get_unique_filename(progress_file.with_stem(progress_file.stem + "_CRASH"))
@@ -358,6 +452,11 @@ except (Exception, KeyboardInterrupt) as e:
     print(f"💥 Run failed: {e}")
     print(f"📋 Partial progress saved to: {crash_file}")
     raise
+finally:
+    try:
+        state["session"].close()
+    except Exception:
+        pass
 
 
 # === AFTER CMA MAIN LOOP ===
@@ -515,7 +614,7 @@ for file in os.listdir(PROCESSING_DIR):
     if rec is not None:
         all_canonical.append(rec)
 
-# --- Log any ports that couldn't be resolved against portdbCanonical.json ---
+# --- Log any ports that couldn't be resolved against world_ports (see common/portdb.py) ---
 unresolved = get_unresolved()
 if unresolved:
     uf = get_unique_filename(LOG_DIR / f"CMA_unresolved_ports_{today_str}.csv")
